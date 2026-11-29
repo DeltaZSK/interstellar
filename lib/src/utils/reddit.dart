@@ -44,6 +44,9 @@ Map<String, String> redditAppHeaders(String deviceId) => {
   'client-vendor-id': deviceId,
   'X-Reddit-Retry': 'attempt=0, max=3',
   'X-Reddit-Compression': '1',
+  'X-Reddit-QoS': 'down-rate-mbps=12.500',
+  'X-Reddit-Media-Codecs': 'available-codecs=video/avc, video/hevc',
+  'Device-Name': 'Google;Pixel 9 Pro',
   'X-Reddit-Http-QoS': 'GOOD',
   'Accept-Language': 'en-US',
 };

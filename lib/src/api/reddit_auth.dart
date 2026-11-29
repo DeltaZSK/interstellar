@@ -180,6 +180,11 @@ Future<(String, DateTime)> redditUserTokenFromSession(
     redditSessionTokenEndpoint,
     headers: {
       'Cookie': sessionCookie,
+      // The exchange is authenticated as the Android app itself: HTTP
+      // Basic auth as the app's client ID. Without it Reddit answers
+      // 400 {"params":{"client":"INVALID"}}.
+      'Authorization':
+          'Basic ${base64Encode(utf8.encode('$redditAndroidClientId:'))}',
       'Content-Type': 'application/json; charset=UTF-8',
       ...redditAppHeaders(id),
     },
