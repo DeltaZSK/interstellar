@@ -215,9 +215,22 @@ class APIThreads {
           if (sortName == 'top') 't': topTime,
         };
 
-        final response = await client.get(path, queryParams: query);
+        // `/best` needs a signed-in user. A guest (anonymous token)
+        // gets a 401 there, so fall back to popular instead of showing
+        // an error for the home feed.
+        try {
+          final response = await client.get(path, queryParams: query);
 
-        return PostListModel.fromReddit(response.bodyJson);
+          return PostListModel.fromReddit(response.bodyJson);
+        } catch (e) {
+          if (source != FeedSource.subscribed) rethrow;
+          final fallback = await client.get(
+            '/r/popular/$sortName',
+            queryParams: query,
+          );
+
+          return PostListModel.fromReddit(fallback.bodyJson);
+        }
     }
   }
 

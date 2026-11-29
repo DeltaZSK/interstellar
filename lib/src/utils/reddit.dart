@@ -1,4 +1,3 @@
-import 'dart:convert';
 import 'dart:math';
 
 import 'package:interstellar/src/utils/utils.dart';
@@ -8,77 +7,79 @@ import 'package:interstellar/src/utils/utils.dart';
 /// Reddit is not a fediverse instance: there is exactly one host,
 /// `reddit.com`, and all authenticated Data API calls go to
 /// `oauth.reddit.com` with a bearer token. Unauthenticated traffic is
-/// blocked by Reddit, so a Reddit account always needs OAuth.
+/// blocked by Reddit, so a Reddit account always needs a token.
 ///
-/// Auth is the Authorization Code flow for an *installed app* (no client
-/// secret). The user creates their own app at
-/// https://www.reddit.com/prefs/apps (type: installed app) and enters its
-/// client ID in the login screen. That client ID is stored in the
-/// `Servers.oauthIdentifier` column, reusing the slot Mbin uses for its
-/// registered OAuth identifier, so no database migration is needed.
+/// Auth no longer uses a user-registered Reddit app: Reddit stopped
+/// accepting new public API apps (Oct 31, 2026), so no new client ID can
+/// be obtained. Instead the fork uses the official Android app's API:
 ///
-/// `duration=permanent` is requested so Reddit returns a refresh token;
-/// access tokens expire after one hour.
-///
-/// Scopes needed for browse / vote / comment:
-/// identity, read, vote, submit, save, subscribe, mysubreddits, history,
-/// edit. (`submit` covers commenting too; there is no separate comment
-/// scope.)
+/// * Anonymous (guest) reads use an application-only token from the
+///   installed-client grant, authenticated as the Android app's client
+///   ID. No login needed; public listings, post detail, comments and
+///   search work. The personalised home feed and all writes need a user.
+/// * Signed-in use exchanges the WebView session cookie for a user token
+///   (`/auth/v2/oauth/access-token/session`). The session cookie is the
+///   long-lived credential (months); the user token is short-lived and
+///   is refreshed by re-exchanging the stored cookie. See
+///   `lib/src/api/reddit_auth.dart`.
 const String redditHost = 'reddit.com';
 const String redditApiHost = 'oauth.reddit.com';
 const String redditAuthHost = 'www.reddit.com';
 
-const List<String> redditScopes = [
-  'identity',
-  'read',
-  'vote',
-  'submit',
-  'save',
-  'subscribe',
-  'mysubreddits',
-  'history',
-  'edit',
-];
+/// The official Reddit Android app's OAuth client ID, used only for the
+/// anonymous installed-client grant. It is the same public ID every
+/// third-party Reddit client that does app-token auth uses (redlib etc.).
+const String redditAndroidClientId = 'ohXpoqrZYub1kg';
 
-Uri get redditAuthorizeEndpoint =>
-    Uri.https(redditAuthHost, '/api/v1/authorize');
-Uri get redditAuthorizeCompactEndpoint =>
-    Uri.https(redditAuthHost, '/api/v1/authorize.compact');
+/// User-Agent the official Android app sends.
+String redditAndroidUserAgent() => 'Reddit/2026.1.0/Android 14';
+
+/// Headers the official Android app sends on its API calls, keyed by a
+/// per-install device ID. Reddit's app API accepts these from non-browser
+/// clients; the www.reddit.com .json pages do not (they are blocked by
+/// TLS fingerprint, which is why reads go to oauth.reddit.com instead).
+Map<String, String> redditAppHeaders(String deviceId) => {
+  'User-Agent': redditAndroidUserAgent(),
+  'X-Reddit-Device-Id': deviceId,
+  'client-vendor-id': deviceId,
+  'X-Reddit-Retry': 'attempt=0, max=3',
+  'X-Reddit-Compression': '1',
+  'X-Reddit-Http-QoS': 'GOOD',
+  'Accept-Language': 'en-US',
+};
+
+/// A random device UUID, as the Android app sends for `device_id`,
+/// `X-Reddit-Device-Id` and `client-vendor-id`.
+String redditRandomDeviceId() {
+  final random = Random.secure();
+  final bytes = List<int>.generate(16, (_) => random.nextInt(256));
+  // Set the version (4) and variant bits so it reads as a UUIDv4.
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  final hex = bytes
+      .map((b) => b.toRadixString(16).padLeft(2, '0'))
+      .join();
+  return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-'
+      '${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20)}';
+}
+
 Uri get redditTokenEndpoint =>
     Uri.https(redditAuthHost, '/api/v1/access_token');
 
-/// Reddit's required User-Agent format is
-/// `<platform>:<app ID>:<version> (by /u/<username>)`. The username is not
-/// known until after login, so the fork uses a unique descriptive agent
-/// without the username part; if Reddit ever throttles it, set this to
-/// include your own `/u/username`.
-String redditUserAgent(String appVersion) =>
-    'android:interstellar-reddit-fork:$appVersion';
+/// Exchange a WebView session cookie for a user OAuth token. Same
+/// endpoint the official Android app uses; the session cookie goes in
+/// the `Cookie` header and the body is a JSON scopes object.
+Uri get redditSessionTokenEndpoint =>
+    Uri.https(redditAuthHost, '/auth/v2/oauth/access-token/session');
 
-/// Build the authorization URL for the installed-app code flow.
-/// `duration=permanent` is what makes Reddit return a refresh token.
-Uri redditAuthorizationUrl({
-  required String clientId,
-  required Uri redirectUri,
-  required String state,
-}) {
-  return redditAuthorizeCompactEndpoint.replace(
-    queryParameters: {
-      'client_id': clientId,
-      'response_type': 'code',
-      'state': state,
-      'redirect_uri': redirectUri.toString(),
-      'duration': 'permanent',
-      'scope': redditScopes.join(' '),
-    },
-  );
-}
-
-String redditRandomState() {
-  final random = Random.secure();
-  final bytes = List<int>.generate(16, (_) => random.nextInt(256));
-  return base64UrlEncode(bytes);
-}
+/// Scopes requested when exchanging a session cookie for a user token.
+const List<String> redditSessionScopes = [
+  '*',
+  'email',
+  'pii',
+  'adsread',
+  'adsedit',
+];
 
 // ---------------------------------------------------------------------------
 // IDs

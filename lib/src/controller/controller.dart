@@ -12,6 +12,7 @@ import 'package:interstellar/src/api/api.dart';
 import 'package:interstellar/src/api/client.dart';
 import 'package:interstellar/src/api/feed_source.dart';
 import 'package:interstellar/src/api/oauth.dart';
+import 'package:interstellar/src/api/reddit_auth.dart';
 import 'package:interstellar/src/controller/database/database.dart';
 import 'package:interstellar/src/controller/feed.dart';
 import 'package:interstellar/src/controller/filter_list.dart';
@@ -481,8 +482,6 @@ class AppController with ChangeNotifier {
     String? username,
     String? password,
     String? totp,
-    // Reddit only: the client ID of the user's own installed Reddit app.
-    String? oauthClientId,
     BuildContext? context,
   }) async {
     switch (software) {
@@ -606,77 +605,60 @@ class AppController with ChangeNotifier {
 
         return;
       case ServerSoftware.reddit:
-        final clientId = oauthClientId?.trim() ?? '';
-        if (clientId.isEmpty) {
+        // Sign in in the WebView; the session cookie is then exchanged
+        // for a user OAuth token. No Reddit app or client ID is needed
+        // (Reddit stopped issuing them). The native cookie reader is
+        // Android-only, so sign-in needs the Android app; guest browsing
+        // works everywhere.
+        if (!PlatformIs.android) {
           throw Exception(
-            'Enter the client ID of your Reddit app (reddit.com/prefs/apps, installed app).',
+            'Reddit sign-in needs the Android app. You can still browse Reddit as a guest.',
           );
         }
-
-        await setServerOAuthIdentifier(server, clientId);
-
-        // Installed apps have no client secret; the code is exchanged
-        // manually in exchangeRedditCode with Basic auth `client_id:`.
-        final state = redditRandomState();
-        final authorizationUrl = redditAuthorizationUrl(
-          clientId: clientId,
-          redirectUri: oauthRedirectUri,
-          state: state,
-        );
-
-        WebViewController? redditWebViewController;
-        if (PlatformIs.android) {
-          redditWebViewController = WebViewController()
-            ..setJavaScriptMode(JavaScriptMode.unrestricted)
-            ..setNavigationDelegate(
-              NavigationDelegate(
-                onNavigationRequest: (request) {
-                  if (request.url.startsWith(oauthRedirectUri.toString())) {
-                    WebViewCookieManager().clearCookies();
-                    context?.router.pop(request.url);
-                    return NavigationDecision.prevent;
-                  }
-                  return NavigationDecision.navigate;
-                },
-              ),
-            )
-            ..loadRequest(authorizationUrl);
-        }
-
-        final redditRes = PlatformIs.android
-            ? await context?.router.push<String>(
-                WebViewRoute(controller: redditWebViewController!),
-              )
-            : await FlutterWebAuth2.authenticate(
-                url: authorizationUrl.toString(),
-                callbackUrlScheme: PlatformIs.linux || PlatformIs.windows
-                    ? oauthRedirectUri.toString()
-                    : oauthRedirectUri.scheme,
-              );
-        if (redditRes == null) {
+        if (context == null) {
           return;
         }
 
-        final redditResult = Uri.parse(redditRes).queryParameters;
+        final redditWebViewController = WebViewController()
+          ..setJavaScriptMode(JavaScriptMode.unrestricted)
+          ..setNavigationDelegate(
+            NavigationDelegate(
+              onNavigationRequest: (request) {
+                // A successful sign-in lands on the home page. Close
+                // the WebView so the session cookie can be read.
+                final uri = Uri.parse(request.url);
+                if (uri.host == redditAuthHost &&
+                    (uri.path == '/' || uri.path.isEmpty)) {
+                  context.router.pop(request.url);
+                  return NavigationDecision.prevent;
+                }
+                return NavigationDecision.navigate;
+              },
+            ),
+          )
+          ..loadRequest(Uri.https(redditAuthHost, '/login'));
 
-        if (!redditResult.containsKey('code')) {
-          throw Exception(redditResult['message'] ?? 'unsuccessful login');
-        }
-        if (redditResult['state'] != null && redditResult['state'] != state) {
-          throw Exception('OAuth state mismatch, login aborted');
-        }
-
-        final credentials = await exchangeRedditCode(
-          clientId: clientId,
-          code: redditResult['code']!,
-          redirectUri: oauthRedirectUri,
+        // The route returns the URL when the delegate pops it, or null
+        // when the user closes it. Either way, a session cookie in the
+        // WebView store means they are signed in, so it is read
+        // afterwards instead of relying on the pop value.
+        await context.router.push<String>(
+          WebViewRoute(controller: redditWebViewController),
         );
 
-        final redditClient = oauth2.Client(
-          credentials,
-          identifier: clientId,
-          secret: '',
-          httpClient: appHttpClient,
+        final sessionCookie = await redditReadWebViewCookies();
+        if (!sessionCookie.contains('reddit_session=')) {
+          throw Exception('Reddit sign-in did not complete. Try again.');
+        }
+
+        final (token, expiry) =
+            await redditUserTokenFromSession(sessionCookie);
+
+        final redditClient = RedditHttpClient(
+          inner: appHttpClient,
+          sessionCookie: sessionCookie,
+          initialUserToken: token,
+          userTokenExpiry: expiry,
         );
 
         final redditUser = await API(
@@ -692,7 +674,16 @@ class AppController with ChangeNotifier {
           redditHandle,
           Account(
             handle: redditHandle,
-            oauth: redditClient.credentials,
+            oauth: oauth2.Credentials(
+              token,
+              tokenEndpoint: redditSessionTokenEndpoint,
+              scopes: redditSessionScopes,
+              expiration: expiry,
+            ),
+            // The session cookie is the long-lived credential; it is
+            // what refreshes the short-lived user token. Stored in the
+            // jwt column, which Reddit otherwise does not use.
+            jwt: sessionCookie,
             isPushRegistered: false,
           ),
           switchNow: true,
@@ -828,25 +819,38 @@ class AppController with ChangeNotifier {
           );
         }
       case ServerSoftware.reddit:
-        // Same OAuth credential storage as Mbin, but the identifier is
-        // the user's own Reddit client ID and installed apps have an
-        // empty secret.
-        final credentials = _accounts[account]?.oauth;
-        if (credentials != null) {
-          final identifier = _servers[instance]!.oauthIdentifier;
-          httpClient = oauth2.Client(
-            credentials,
-            identifier: identifier,
-            secret: '',
-            onCredentialsRefreshed: (newCredentials) async {
-              setAccount(
-                account,
-                _accounts[account]!.copyWith(oauth: Value(newCredentials)),
-              );
-            },
-            httpClient: appHttpClient,
-          );
-        }
+        // Reads and writes go through the app API with either a user
+        // token (signed in, exchanged from the stored session cookie)
+        // or an anonymous token (guest). The stored user token is
+        // refreshed by re-exchanging the session cookie; the anonymous
+        // token is refreshed by re-running the installed-client grant.
+        // No user-registered Reddit app is involved.
+        final storedAccount = _accounts[account];
+        final sessionCookie = storedAccount?.jwt;
+        final stored = storedAccount?.oauth;
+        httpClient = RedditHttpClient(
+          inner: appHttpClient,
+          sessionCookie: sessionCookie,
+          initialUserToken: stored?.accessToken,
+          userTokenExpiry: stored?.expiration,
+          onUserTokenRefreshed: (token, expiry) async {
+            final current = _accounts[account];
+            if (current == null) return;
+            setAccount(
+              account,
+              current.copyWith(
+                oauth: Value(
+                  oauth2.Credentials(
+                    token,
+                    tokenEndpoint: redditSessionTokenEndpoint,
+                    scopes: redditSessionScopes,
+                    expiration: expiry,
+                  ),
+                ),
+              ),
+            );
+          },
+        );
       case ServerSoftware.lemmy:
       case ServerSoftware.piefed:
         final jwt = _accounts[account]!.jwt;
