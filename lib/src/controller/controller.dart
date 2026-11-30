@@ -619,26 +619,46 @@ class AppController with ChangeNotifier {
           return;
         }
 
-        final redditWebViewController = WebViewController()
-          ..setJavaScriptMode(JavaScriptMode.unrestricted)
-          ..setNavigationDelegate(
-            NavigationDelegate(
-              onNavigationRequest: (request) {
-                // A successful sign-in lands on the home page. Close
-                // the WebView so the session cookie can be read.
-                final uri = Uri.parse(request.url);
-                if (uri.host == redditAuthHost &&
-                    (uri.path == '/' || uri.path.isEmpty)) {
-                  context.router.pop(request.url);
-                  return NavigationDecision.prevent;
-                }
-                return NavigationDecision.navigate;
-              },
-            ),
-          )
-          ..loadRequest(Uri.https(redditAuthHost, '/login'));
+        // The token exchange runs as JavaScript inside this WebView
+        // (a real browser), because Reddit blocks the same request
+        // from the app's own network stack.
+        (String, DateTime)? exchangedToken;
+        var exchangeStarted = false;
 
-        // The route returns the URL when the delegate pops it, or null
+        final redditWebViewController = WebViewController()
+          ..setJavaScriptMode(JavaScriptMode.unrestricted);
+        redditWebViewController.setNavigationDelegate(
+          NavigationDelegate(
+            onPageFinished: (url) {
+              final uri = Uri.parse(url);
+              if (!exchangeStarted &&
+                  uri.host == redditAuthHost &&
+                  (uri.path == '/' || uri.path.isEmpty)) {
+                exchangeStarted = true;
+                // A successful sign-in lands on the home page.
+                // Exchange the session for a user token here, then
+                // close the WebView.
+                () async {
+                  try {
+                    exchangedToken =
+                        await redditExchangeSessionInWebView(
+                      redditWebViewController,
+                    );
+                  } catch (_) {
+                    // The exchange failed; the Dart fallback runs
+                    // after the WebView closes.
+                  }
+                  if (context.mounted) context.router.pop(url);
+                }();
+              }
+            },
+          ),
+        );
+        redditWebViewController.loadRequest(
+          Uri.https(redditAuthHost, '/login'),
+        );
+
+        // The route returns the URL when the WebView pops, or null
         // when the user closes it. Either way, a session cookie in the
         // WebView store means they are signed in, so it is read
         // afterwards instead of relying on the pop value.
@@ -651,7 +671,7 @@ class AppController with ChangeNotifier {
           throw Exception('Reddit sign-in did not complete. Try again.');
         }
 
-        final (token, expiry) =
+        final (token, expiry) = exchangedToken ??
             await redditUserTokenFromSession(sessionCookie);
 
         final redditClient = RedditHttpClient(

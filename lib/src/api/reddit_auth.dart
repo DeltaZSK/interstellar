@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 import 'package:interstellar/src/api/client.dart';
 import 'package:interstellar/src/utils/globals.dart';
 import 'package:interstellar/src/utils/reddit.dart';
+import 'package:webview_flutter/webview_flutter.dart';
 
 /// Reddit auth for the fork: the official Android app's API, without a
 /// user-registered Reddit app.
@@ -171,6 +172,11 @@ class RedditHttpClient extends http.BaseClient {
 /// the token and its expiry. The session cookie is the long-lived
 /// credential; the token is short-lived and is refreshed by calling this
 /// again with the same cookie.
+///
+/// Note: Reddit blocks this request from the app's own network stack
+/// (HTTP 403, its bot-protection page), so sign-in runs the exchange
+/// inside the WebView instead (see [redditExchangeSessionInWebView]).
+/// This Dart version is kept as a fallback and for token refresh.
 Future<(String, DateTime)> redditUserTokenFromSession(
   String sessionCookie, {
   String? deviceId,
@@ -196,6 +202,63 @@ Future<(String, DateTime)> redditUserTokenFromSession(
   final token = json['access_token']! as String;
   final expiry = DateTime.now().add(
     Duration(seconds: json['expires_in'] as int? ?? 3600),
+  );
+  return (token, expiry);
+}
+
+/// Exchange the sign-in WebView's session for a user token by running
+/// the request as JavaScript inside the WebView.
+///
+/// Reddit blocks the same request from the app's own network stack
+/// (HTTP 403, its bot-protection page), but the WebView is a real
+/// browser, so its requests are accepted. The session cookie is sent
+/// automatically because the fetch is same-origin. Returns the token
+/// and its expiry.
+Future<(String, DateTime)> redditExchangeSessionInWebView(
+  WebViewController controller,
+) async {
+  final deviceId = redditRandomDeviceId();
+  final basic = base64Encode(utf8.encode('$redditAndroidClientId:'));
+  final scopesJson = jsonEncode(redditSessionScopes);
+  final js = '''
+(async () => {
+  try {
+    const r = await fetch('https://www.reddit.com/auth/v2/oauth/access-token/session', {
+      method: 'POST',
+      headers: {
+        'Authorization': 'Basic $basic',
+        'Content-Type': 'application/json; charset=UTF-8',
+        'X-Reddit-Device-Id': '$deviceId',
+        'client-vendor-id': '$deviceId',
+        'X-Reddit-Retry': 'attempt=0, max=3',
+        'X-Reddit-Compression': '1',
+        'X-Reddit-QoS': 'down-rate-mbps=12.500',
+        'X-Reddit-Media-Codecs': 'available-codecs=video/avc, video/hevc',
+        'Device-Name': 'Google;Pixel 9 Pro',
+        'X-Reddit-Http-QoS': 'GOOD',
+        'Accept-Language': 'en-US',
+      },
+      body: JSON.stringify({scopes: $scopesJson}),
+      credentials: 'include',
+    });
+    const text = await r.text();
+    return JSON.stringify({status: r.status, body: text});
+  } catch (e) {
+    return JSON.stringify({status: 0, body: String(e)});
+  }
+})()
+''';
+  final result = await controller.runJavaScriptReturningResult(js);
+  final outer = jsonDecode(result.toString()) as Map<String, dynamic>;
+  final status = outer['status'] as int;
+  final body = outer['body'] as String;
+  if (status != 200) {
+    throw Exception('Reddit session exchange failed: HTTP $status: $body');
+  }
+  final data = jsonDecode(body) as Map<String, dynamic>;
+  final token = data['access_token'] as String;
+  final expiry = DateTime.now().add(
+    Duration(seconds: data['expires_in'] as int? ?? 3600),
   );
   return (token, expiry);
 }
