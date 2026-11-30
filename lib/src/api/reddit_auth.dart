@@ -5,7 +5,7 @@ import 'package:http/http.dart' as http;
 import 'package:interstellar/src/api/client.dart';
 import 'package:interstellar/src/utils/globals.dart';
 import 'package:interstellar/src/utils/reddit.dart';
-import 'package:webview_flutter/webview_flutter.dart';
+import 'package:interstellar/src/utils/utils.dart';
 
 /// Reddit auth for the fork: the official Android app's API, without a
 /// user-registered Reddit app.
@@ -173,14 +173,24 @@ class RedditHttpClient extends http.BaseClient {
 /// credential; the token is short-lived and is refreshed by calling this
 /// again with the same cookie.
 ///
-/// Note: Reddit blocks this request from the app's own network stack
-/// (HTTP 403, its bot-protection page), so sign-in runs the exchange
-/// inside the WebView instead (see [redditExchangeSessionInWebView]).
-/// This Dart version is kept as a fallback and for token refresh.
+/// On Android this runs through native OkHttp (see
+/// [redditExchangeSessionViaOkHttp]): OkHttp is the official Reddit
+/// app's network stack, so Reddit accepts it, where the Dart exchange
+/// is blocked (HTTP 403). The Dart exchange below is only a fallback.
 Future<(String, DateTime)> redditUserTokenFromSession(
   String sessionCookie, {
   String? deviceId,
 }) async {
+  if (PlatformIs.android) {
+    try {
+      return await redditExchangeSessionViaOkHttp(
+        sessionCookie,
+        deviceId: deviceId,
+      );
+    } catch (_) {
+      // Fall through to the Dart exchange.
+    }
+  }
   final id = deviceId ?? redditRandomDeviceId();
   final response = await appHttpClient.post(
     redditSessionTokenEndpoint,
@@ -206,52 +216,35 @@ Future<(String, DateTime)> redditUserTokenFromSession(
   return (token, expiry);
 }
 
-/// Exchange the sign-in WebView's session for a user token by running
-/// the request as JavaScript inside the WebView.
+/// Exchange a session cookie for a user token through native OkHttp.
 ///
-/// Reddit blocks the same request from the app's own network stack
-/// (HTTP 403, its bot-protection page), but the WebView is a real
-/// browser, so its requests are accepted. The session cookie is sent
-/// automatically because the fetch is same-origin. Returns the token
-/// and its expiry.
-Future<(String, DateTime)> redditExchangeSessionInWebView(
-  WebViewController controller,
-) async {
-  final deviceId = redditRandomDeviceId();
-  final basic = base64Encode(utf8.encode('$redditAndroidClientId:'));
-  final scopesJson = jsonEncode(redditSessionScopes);
-  final js = '''
-(async () => {
-  try {
-    const r = await fetch('https://www.reddit.com/auth/v2/oauth/access-token/session', {
-      method: 'POST',
-      headers: {
-        'Authorization': 'Basic $basic',
-        'Content-Type': 'application/json; charset=UTF-8',
-        'X-Reddit-Device-Id': '$deviceId',
-        'client-vendor-id': '$deviceId',
-        'X-Reddit-Retry': 'attempt=0, max=3',
-        'X-Reddit-Compression': '1',
-        'X-Reddit-QoS': 'down-rate-mbps=12.500',
-        'X-Reddit-Media-Codecs': 'available-codecs=video/avc, video/hevc',
-        'Device-Name': 'Google;Pixel 9 Pro',
-        'X-Reddit-Http-QoS': 'GOOD',
-        'Accept-Language': 'en-US',
-      },
-      body: JSON.stringify({scopes: $scopesJson}),
-      credentials: 'include',
-    });
-    const text = await r.text();
-    return JSON.stringify({status: r.status, body: text});
-  } catch (e) {
-    return JSON.stringify({status: 0, body: String(e)});
-  }
-})()
-''';
-  final result = await controller.runJavaScriptReturningResult(js);
-  final outer = jsonDecode(result.toString()) as Map<String, dynamic>;
-  final status = outer['status'] as int;
-  final body = outer['body'] as String;
+/// OkHttp is the official Reddit app's network stack, so its TLS
+/// fingerprint is accepted by Reddit's bot protection, where the app's
+/// Dart HTTP stack and the WebView are blocked. Android-only. Returns
+/// the token and its expiry. See `MainActivity.kt`.
+Future<(String, DateTime)> redditExchangeSessionViaOkHttp(
+  String sessionCookie, {
+  String? deviceId,
+}) async {
+  final id = deviceId ?? redditRandomDeviceId();
+  final headers = <String, String>{
+    'Cookie': sessionCookie,
+    // The exchange is authenticated as the Android app itself: HTTP
+    // Basic auth as the app's client ID. Without it Reddit answers
+    // 400 {"params":{"client":"INVALID"}}.
+    'Authorization':
+        'Basic ${base64Encode(utf8.encode('$redditAndroidClientId:'))}',
+    ...redditAppHeaders(id),
+  };
+  final result = await redditCookieChannel.invokeMethod(
+    'exchangeSession',
+    {
+      'headers': headers,
+      'body': jsonEncode({'scopes': redditSessionScopes}),
+    },
+  ) as Map;
+  final status = result['status'] as int? ?? 0;
+  final body = result['body'] as String? ?? '';
   if (status != 200) {
     throw Exception('Reddit session exchange failed: HTTP $status: $body');
   }

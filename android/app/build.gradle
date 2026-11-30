@@ -88,4 +88,9 @@ flutter {
 
 dependencies {
   coreLibraryDesugaring "com.android.tools:desugar_jdk_libs:2.1.4"
+  // OkHttp is the official Reddit app's network stack. Reddit's bot
+  // protection accepts its TLS fingerprint, where the app's Dart HTTP
+  // stack and the WebView are blocked, so the Reddit session exchange
+  // runs through it (see MainActivity.kt).
+  implementation "com.squareup.okhttp3:okhttp:4.12.0"
 }
